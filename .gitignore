@@ -1,0 +1,6 @@
+# Generated per run; the config is club-specific
+config.json
+payloads/
+preview.txt
+sent.log
+__pycache__/
