@@ -13,7 +13,12 @@ For any AI assistant that can run commands on the user's computer (Claude Code, 
 
 ## The flow
 
-**1. Check Python.** Run `python3 --version` (3.9 or newer). If it is missing, tell the user how to install it.
+**1. Make sure Python is available.** Try `python3 --version`, then `python --version`, then `py -3 --version` (Windows). Use whichever answers with 3.9 or newer for every command below (the examples write `python3`).
+If none works, install Python yourself, but first tell the user what you are about to install and ask for a yes:
+- **Windows:** `winget install --id Python.Python.3.12 -e`. Afterwards open a new terminal so the command is found, then use `py -3`.
+- **macOS:** if Homebrew exists, `brew install python`. Otherwise run `xcode-select --install`; a system window opens and the user must click Install, then wait for it to finish.
+- **Linux:** `sudo apt install python3` (or the distribution's equivalent). This asks for the user's password, which only the user types.
+Check the version again afterwards. If installation is blocked (no permission, no internet), say exactly what failed and stop.
 
 **2. Configure (once per club).** If `config.json` is missing or the user changed something in Arbox, run `python3 configure.py`.
 - With no saved key it needs a hidden prompt, so tell the user to run `python3 configure.py` themselves in a terminal (in Claude Code they can type `!` before the command) and paste the key there. Never take the key in chat.
