@@ -11,7 +11,7 @@ Safety:
   - the Arbox API has no delete or update for workouts, so send one date first and check it in Arbox
   - stops at the first failed request
   - successes go to sent.log and a date already in sent.log is never sent again
-  - the key is read from ARBOX_API_KEY and is never printed
+  - the key comes from ARBOX_API_KEY or the file saved by configure.py, and is never printed
 Standard library only.
 """
 import argparse
@@ -19,13 +19,10 @@ import json
 import os
 import sys
 import time
-import urllib.error
-import urllib.request
+
+import arbox
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-URL = "https://arboxserver.arboxapp.com/api/public/v3/workouts/publish"
-# Cloudflare blocks the default Python User-Agent (error 1010), so send our own.
-USER_AGENT = "arbox-workout-publisher/1.0"
 
 
 def read_log(path):
@@ -33,20 +30,6 @@ def read_log(path):
         return set()
     with open(path, encoding="utf-8") as f:
         return {line.split()[0] for line in f if line.strip()}
-
-
-def publish(body, key):
-    req = urllib.request.Request(
-        URL,
-        data=body,
-        method="POST",
-        headers={"api-key": key, "Content-Type": "application/json", "User-Agent": USER_AGENT},
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            return r.status, r.read().decode("utf-8", "replace")
-    except urllib.error.HTTPError as e:
-        return e.code, e.read().decode("utf-8", "replace")
 
 
 def main():
@@ -59,6 +42,8 @@ def main():
 
     payload_dir = os.path.join(args.dir, "payloads")
     log_path = os.path.join(args.dir, "sent.log")
+    if not os.path.isdir(payload_dir):
+        sys.exit("No payloads yet. Run build_payloads.py first.")
     available = sorted(f[:-5] for f in os.listdir(payload_dir) if f.endswith(".json"))
     dates = available if args.all else args.dates
     if not dates:
@@ -69,9 +54,9 @@ def main():
 
     key = None
     if args.yes:
-        key = os.environ.get("ARBOX_API_KEY")
+        key = arbox.load_key()
         if not key:
-            sys.exit("ARBOX_API_KEY is not set in this shell")
+            sys.exit("No Arbox API key is saved. Run `python3 configure.py` in a terminal first.")
 
     sent = read_log(log_path)
     for d in dates:
@@ -84,7 +69,7 @@ def main():
         if not args.yes:
             print(d, "DRY RUN,", len(payload["workouts"]), "workout part(s)")
             continue
-        status, text = publish(body, key)
+        status, text = arbox.request("POST", "workouts/publish", key, body)
         print(d, status, text)
         if status != 200:
             sys.exit("stopped at the first failure")

@@ -6,10 +6,16 @@ Input:  an HTML file that embeds `const DAYS = {"DD-MM": {"weekday": ..., "lines
         or a plain text file (.txt or .md) where each day starts with a "## DD-MM Weekday" line.
 Output: one payload per date in ./payloads/YYYY-MM-DD.json plus ./preview.txt.
 
+The year is worked out from the file title or today's date, and past days are skipped by default
+(use --from to start at another date). If anything cannot be built, nothing is written, so a
+later `send_days.py --all` can never send a partial month.
+
 Nothing is sent to Arbox here. Review preview.txt, then use send_days.py.
 Standard library only.
 """
 import argparse
+import collections
+import datetime
 import json
 import os
 import re
@@ -37,6 +43,7 @@ MARKERS = {
     "Logistics / Scaling:": "scaling",
     "Coaching Goals:": "coach",
 }
+SECTION_LABELS = {"strength": "Strength", "skill": "Skill", "technique": "Technique", "metcon": "Metcon", "prep": "Prep"}
 
 # Practice blocks are classified by movement: gymnastics skills vs barbell technique.
 SKILL_WORDS = [
@@ -46,6 +53,18 @@ SKILL_WORDS = [
 ]
 TECHNIQUE_WORDS = ["snatch", "clean", "jerk", "deadlift", "complex", "barbell", "squat"]
 
+
+class AmbiguousPractice(Exception):
+    pass
+
+
+class MissingSection(Exception):
+    def __init__(self, kind):
+        super().__init__(kind)
+        self.kind = kind
+
+
+# ---------- reading the program ----------
 
 def extract_days(text):
     """Return the DAYS object embedded in an HTML file (string-aware brace matching)."""
@@ -96,24 +115,58 @@ def parse_text(text):
     return days
 
 
-def load_days(path):
+def title_year(html):
+    """Year written in the page <title> (for example 'HYPR December 2026'), or None."""
+    m = re.search(r"<title[^>]*>(.*?)</title>", html, re.S | re.I)
+    y = re.search(r"\b(20\d{2})\b", m.group(1)) if m else None
+    return int(y.group(1)) if y else None
+
+
+def load_program(path):
+    """Return (days, year_hint) for an HTML, JSON or plain text program file."""
     with open(path, encoding="utf-8") as f:
         text = f.read()
     lower = path.lower()
     if lower.endswith(".json"):
-        return json.loads(text)
+        return json.loads(text), None
     if lower.endswith((".txt", ".md")):
-        return parse_text(text)
-    return extract_days(text)
+        return parse_text(text), None
+    return extract_days(text), title_year(text)
 
 
-def to_iso(key, program_start):
-    """Turn 'DD-MM' into an ISO date; months before the start month belong to the next year."""
-    day, month = (int(x) for x in key.split("-"))
-    start_year, start_month = int(program_start[:4]), int(program_start[5:7])
-    year = start_year + 1 if month < start_month else start_year
-    return f"{year:04d}-{month:02d}-{day:02d}"
+# ---------- dates ----------
 
+def assign_dates(keys, hint_year=None, today=None):
+    """Map 'DD-MM' keys to ISO dates.
+
+    A program can cross a year end (for example 29-11 to 02-01). The month that follows the
+    largest gap between the months present is where the program starts. With a year hint (from
+    the file title) the month holding most days gets that year; without one, the year closest
+    to today is used.
+    """
+    today = today or datetime.date.today()
+    parsed = {k: tuple(int(x) for x in k.split("-")) for k in keys}  # key -> (day, month)
+    counts = collections.Counter(m for _, m in parsed.values())
+    months = sorted(counts)
+    if len(months) == 1:
+        start = months[0]
+    else:
+        gaps = []
+        for i, m in enumerate(months):
+            nxt = months[(i + 1) % len(months)]
+            gaps.append(((nxt - m) % 12 or 12, nxt))
+        start = max(gaps)[1]
+    if hint_year is not None:
+        dominant = max(counts, key=lambda m: (counts[m], -((m - start) % 12)))
+        base = hint_year if dominant >= start else hint_year - 1
+    else:
+        base = min(
+            (abs((datetime.date(y, start, 1) - today).days), y) for y in (today.year - 1, today.year, today.year + 1)
+        )[1]
+    return {k: f"{base + (1 if m < start else 0):04d}-{m:02d}-{d:02d}" for k, (d, m) in parsed.items()}
+
+
+# ---------- building ----------
 
 def classify_practice(lines):
     """Return 'skill', 'technique', or None when the movements do not decide it."""
@@ -173,6 +226,8 @@ def build_payload(key, day, config, iso):
             kind = config.get("practice_overrides", {}).get(key) or classify_practice(body)
             if kind is None:
                 raise AmbiguousPractice(key)
+        if not config.get("sections", {}).get(kind):
+            raise MissingSection(kind)
         sections.append((kind, body))
     payload = {
         "date": iso,
@@ -189,51 +244,87 @@ def build_payload(key, day, config, iso):
     return payload, [k for k, _ in sections]
 
 
-class AmbiguousPractice(Exception):
-    pass
-
-
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("program", help="HTML or JSON program file")
-    ap.add_argument("--config", default=os.path.join(HERE, "config.json"))
-    ap.add_argument("--from", dest="from_date", help="first date to build (YYYY-MM-DD); overrides config")
-    ap.add_argument("--out", default=HERE, help="folder for payloads/ and preview.txt")
-    args = ap.parse_args()
-
-    with open(args.config, encoding="utf-8") as f:
-        config = json.load(f)
-    from_date = args.from_date or config.get("from_date") or config["program_start"]
-    days = load_days(args.program)
-
-    payload_dir = os.path.join(args.out, "payloads")
-    os.makedirs(payload_dir, exist_ok=True)
-    preview, ambiguous, built = [], [], 0
-    for key in sorted(days, key=lambda k: to_iso(k, config["program_start"])):
-        iso = to_iso(key, config["program_start"])
+def build_all(days, config, dates, from_date):
+    """Build every payload from `from_date` on. Returns (payloads, preview_lines, problems, skipped)."""
+    payloads, preview, skipped = {}, [], 0
+    ambiguous, missing = [], collections.defaultdict(list)
+    for key in sorted(days, key=lambda k: dates[k]):
+        iso = dates[key]
         if iso < from_date:
+            skipped += 1
             continue
         try:
             payload, kinds = build_payload(key, days[key], config, iso)
         except AmbiguousPractice:
             ambiguous.append(key)
             continue
-        with open(os.path.join(payload_dir, iso + ".json"), "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False, indent=1)
+        except MissingSection as e:
+            missing[e.kind].append(key)
+            continue
+        payloads[iso] = payload
         preview.append(f"##### {iso} ({days[key].get('weekday', '')}) -> " + " + ".join(kinds))
         for kind, w in zip(kinds, payload["workouts"]):
             preview += [f"--- {kind}", w["comment"]]
         preview.append("")
-        built += 1
+    problems = []
+    if ambiguous:
+        problems.append(
+            "Practice blocks that need a decision (skill or technique): " + ", ".join(ambiguous)
+            + '. Add them to "practice_overrides" in config.json, e.g. {"05-12": "skill"}, then build again.'
+        )
+    for kind, keys in missing.items():
+        problems.append(
+            f"Arbox has no '{SECTION_LABELS.get(kind, kind)}' section (days {', '.join(keys)}). "
+            "Create it in Arbox, run configure.py again, then build again."
+        )
+    return payloads, preview, problems, skipped
 
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("program", help="HTML, JSON or plain text program file")
+    ap.add_argument("--config", default=os.path.join(HERE, "config.json"))
+    ap.add_argument("--from", dest="from_date", help="first date to build (YYYY-MM-DD); default is today")
+    ap.add_argument("--year", type=int, help="year of the program's main month, when it cannot be worked out")
+    ap.add_argument("--out", default=HERE, help="folder for payloads/ and preview.txt")
+    args = ap.parse_args()
+
+    if not os.path.exists(args.config):
+        sys.exit("No config.json yet. Run `python3 configure.py` first.")
+    with open(args.config, encoding="utf-8") as f:
+        config = json.load(f)
+    if not config.get("box_category_id") or not config.get("workout_type_id"):
+        sys.exit("config.json is incomplete (class or workout type). Run `python3 configure.py` again.")
+
+    days, hint = load_program(args.program)
+    today = datetime.date.today()
+    dates = assign_dates(days, args.year or hint, today)
+    from_date = args.from_date or today.isoformat()
+    payloads, preview, problems, skipped = build_all(days, config, dates, from_date)
+
+    # Always clear old payloads first so an earlier month can never be sent by mistake.
+    payload_dir = os.path.join(args.out, "payloads")
+    os.makedirs(payload_dir, exist_ok=True)
+    for name in os.listdir(payload_dir):
+        if name.endswith(".json"):
+            os.remove(os.path.join(payload_dir, name))
+
+    if problems:
+        print("Nothing was written because of these problems:")
+        for p in problems:
+            print(" -", p)
+        sys.exit(2)
+
+    for iso, payload in payloads.items():
+        with open(os.path.join(payload_dir, iso + ".json"), "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=1)
     with open(os.path.join(args.out, "preview.txt"), "w", encoding="utf-8") as f:
         f.write("\n".join(preview))
-    print(f"{built} payloads built in {payload_dir}")
-    print(f"review {os.path.join(args.out, 'preview.txt')} before sending")
-    if ambiguous:
-        print("\nPractice blocks that need a decision (skill or technique):", ", ".join(ambiguous))
-        print('Add them to "practice_overrides" in config.json, e.g. {"05-12": "skill"}, then build again.')
-        sys.exit(2)
+    if not payloads:
+        sys.exit(f"No days on or after {from_date} in this program ({skipped} earlier days skipped).")
+    first, last = min(payloads), max(payloads)
+    print(f"{len(payloads)} days built, {first} to {last} ({skipped} earlier days skipped)")
+    print(f"Review {os.path.join(args.out, 'preview.txt')} before sending.")
 
 
 if __name__ == "__main__":
