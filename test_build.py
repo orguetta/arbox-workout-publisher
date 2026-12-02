@@ -15,6 +15,20 @@ class BuildTests(unittest.TestCase):
         html = '<script>const DAYS = {"01-12": {"weekday": "Tue", "lines": ["a { b", "c } d"]}}; render();</script>'
         self.assertEqual(b.extract_days(html)["01-12"]["lines"], ["a { b", "c } d"])
 
+    def test_plain_text_program_matches_the_json_form(self):
+        text = "## 7-12 Monday\nStrength:\nEvery 2:30 x 5\n\nMetcon:\nFor Time:\n## 08-12\nMetcon:\n10 Burpees\n"
+        days = b.parse_text(text)
+        self.assertEqual(
+            days["07-12"], {"weekday": "Monday", "lines": ["Strength:", "Every 2:30 x 5", "Metcon:", "For Time:"]}
+        )
+        self.assertEqual(days["08-12"]["lines"], ["Metcon:", "10 Burpees"])
+
+    def test_plain_text_rejects_text_before_the_first_heading_and_empty_files(self):
+        with self.assertRaises(ValueError):
+            b.parse_text("Strength:\n## 07-12\nMetcon:")
+        with self.assertRaises(ValueError):
+            b.parse_text("nothing here")
+
     def test_year_rolls_over_after_december(self):
         self.assertEqual(b.to_iso("07-12", "2026-11-29"), "2026-12-07")
         self.assertEqual(b.to_iso("02-01", "2026-11-29"), "2027-01-02")

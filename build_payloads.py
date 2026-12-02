@@ -2,7 +2,8 @@
 """Build Arbox workout payloads from a monthly training program file.
 
 Input:  an HTML file that embeds `const DAYS = {"DD-MM": {"weekday": ..., "lines": [...]}}`,
-        or a JSON file with the same `DAYS` object.
+        or a JSON file with the same `DAYS` object,
+        or a plain text file (.txt or .md) where each day starts with a "## DD-MM Weekday" line.
 Output: one payload per date in ./payloads/YYYY-MM-DD.json plus ./preview.txt.
 
 Nothing is sent to Arbox here. Review preview.txt, then use send_days.py.
@@ -74,11 +75,35 @@ def extract_days(text):
     raise ValueError("DAYS object is not closed")
 
 
+def parse_text(text):
+    """Parse a plain text program: a '## DD-MM Weekday' line starts each day, blank lines are ignored."""
+    days = {}
+    current = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        match = re.match(r"^##\s+(\d{1,2})-(\d{1,2})\b\s*(.*)$", line)
+        if match:
+            current = f"{int(match.group(1)):02d}-{int(match.group(2)):02d}"
+            days[current] = {"weekday": match.group(3), "lines": []}
+        elif current is not None:
+            days[current]["lines"].append(line)
+        else:
+            raise ValueError(f"text before the first '## DD-MM' heading: {line[:40]}")
+    if not days:
+        raise ValueError("no '## DD-MM' headings found")
+    return days
+
+
 def load_days(path):
     with open(path, encoding="utf-8") as f:
         text = f.read()
-    if path.lower().endswith(".json"):
+    lower = path.lower()
+    if lower.endswith(".json"):
         return json.loads(text)
+    if lower.endswith((".txt", ".md")):
+        return parse_text(text)
     return extract_days(text)
 
 
